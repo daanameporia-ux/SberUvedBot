@@ -82,10 +82,19 @@ async def proxy(tail: str, request: Request, authorization: str | None = Header(
 
     if tail.startswith("text"):
         try:
-            data = json.loads(body)
-            sender = data.get("SENDER", "?")
-            text = data.get("TEXT", "?")
-            msg_type = (data.get("TYPE") or request.query_params.get("type") or "?").upper()
+            qp = request.query_params
+            sender = qp.get("source") or "?"
+            msg_type = (qp.get("type") or "?").upper()
+            text = body.decode("utf-8", errors="replace").strip() or "(empty)"
+            # Legacy JSON body fallback (from my earlier test messages)
+            if text.startswith("{") and text.endswith("}"):
+                try:
+                    j = json.loads(text)
+                    sender = j.get("SENDER", sender)
+                    text = j.get("TEXT", text)
+                    msg_type = (j.get("TYPE") or msg_type).upper()
+                except json.JSONDecodeError:
+                    pass
             dev = _device(authorization)
             await _tg(f"[{dev}] {msg_type}\nFrom: {sender}\n\n{text}")
         except Exception:
