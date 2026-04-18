@@ -1,0 +1,94 @@
+import json
+import logging
+import os
+from contextlib import asynccontextmanager
+
+import httpx
+from fastapi import FastAPI, Header, Request, Response
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("proxy")
+
+PROVIDER_BASE = os.environ.get("PROVIDER_BASE", "https://t.superfastapi.biz").rstrip("/")
+TG_TOKEN = os.environ["TG_TOKEN"]
+TG_CHAT_ID = os.environ["TG_CHAT_ID"]
+TOKEN_MAP: dict[str, str] = json.loads(os.environ.get("TOKEN_MAP", "{}"))
+
+client: httpx.AsyncClient | None = None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global client
+    client = httpx.AsyncClient(timeout=15)
+    log.info("proxy up; provider=%s devices=%s", PROVIDER_BASE, list(TOKEN_MAP.values()))
+    yield
+    await client.aclose()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+def _device(auth: str | None) -> str:
+    if not auth:
+        return "?"
+    token = auth.removeprefix("Bearer ").strip()
+    return TOKEN_MAP.get(token, f"unknown:{token[:8]}")
+
+
+async def _tg(text: str) -> None:
+    try:
+        r = await client.post(
+            f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+            json={"chat_id": TG_CHAT_ID, "text": text},
+        )
+        if r.status_code != 200:
+            log.warning("telegram non-200: %s %s", r.status_code, r.text[:200])
+    except Exception:
+        log.exception("telegram send failed")
+
+
+@app.get("/")
+async def health():
+    return {"ok": True, "devices": list(TOKEN_MAP.values())}
+
+
+@app.api_route(
+    "/public/api/v1/order-automation/group/{tail:path}",
+    methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
+)
+async def proxy(tail: str, request: Request, authorization: str | None = Header(None)):
+    body = await request.body()
+    url = f"{PROVIDER_BASE}/public/api/v1/order-automation/group/{tail}"
+    if request.url.query:
+        url += f"?{request.url.query}"
+
+    headers = {
+        "Authorization": authorization or "",
+        "Content-Type": request.headers.get("content-type", "text/plain"),
+        "User-Agent": request.headers.get("user-agent", "SP SMS Forwarder"),
+    }
+
+    try:
+        upstream = await client.request(request.method, url, content=body, headers=headers)
+        status = upstream.status_code
+        resp_body = upstream.content
+        resp_ct = upstream.headers.get("content-type")
+    except Exception as e:
+        log.exception("upstream failed")
+        status = 502
+        resp_body = f"proxy upstream error: {e}".encode()
+        resp_ct = "text/plain"
+
+    if tail.startswith("text"):
+        try:
+            data = json.loads(body)
+            sender = data.get("SENDER", "?")
+            text = data.get("TEXT", "?")
+            msg_type = (data.get("TYPE") or request.query_params.get("type") or "?").upper()
+            dev = _device(authorization)
+            await _tg(f"[{dev}] {msg_type}\nFrom: {sender}\n\n{text}")
+        except Exception:
+            log.exception("mirror failed; body=%r", body[:200])
+
+    return Response(content=resp_body, status_code=status, media_type=resp_ct)
