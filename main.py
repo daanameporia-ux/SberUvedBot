@@ -13,6 +13,8 @@ PROVIDER_BASE = os.environ.get("PROVIDER_BASE", "https://t.superfastapi.biz").rs
 TG_TOKEN = os.environ["TG_TOKEN"]
 TG_CHAT_ID = os.environ["TG_CHAT_ID"]
 TOKEN_MAP: dict[str, str] = json.loads(os.environ.get("TOKEN_MAP", "{}"))
+# Pause forwarding to provider. Telegram mirror still works. Set UPSTREAM_PAUSED=0 to resume.
+UPSTREAM_PAUSED = os.environ.get("UPSTREAM_PAUSED", "1") == "1"
 
 client: httpx.AsyncClient | None = None
 
@@ -21,7 +23,12 @@ client: httpx.AsyncClient | None = None
 async def lifespan(_app: FastAPI):
     global client
     client = httpx.AsyncClient(timeout=15)
-    log.info("proxy up; provider=%s devices=%s", PROVIDER_BASE, list(TOKEN_MAP.values()))
+    log.info(
+        "proxy up; provider=%s paused=%s devices=%s",
+        PROVIDER_BASE,
+        UPSTREAM_PAUSED,
+        list(TOKEN_MAP.values()),
+    )
     yield
     await client.aclose()
 
@@ -50,7 +57,7 @@ async def _tg(text: str) -> None:
 
 @app.get("/")
 async def health():
-    return {"ok": True, "devices": list(TOKEN_MAP.values())}
+    return {"ok": True, "paused": UPSTREAM_PAUSED, "devices": list(TOKEN_MAP.values())}
 
 
 @app.api_route(
@@ -69,16 +76,21 @@ async def proxy(tail: str, request: Request, authorization: str | None = Header(
         "User-Agent": request.headers.get("user-agent", "SP SMS Forwarder"),
     }
 
-    try:
-        upstream = await client.request(request.method, url, content=body, headers=headers)
-        status = upstream.status_code
-        resp_body = upstream.content
-        resp_ct = upstream.headers.get("content-type")
-    except Exception as e:
-        log.exception("upstream failed")
-        status = 502
-        resp_body = f"proxy upstream error: {e}".encode()
+    if UPSTREAM_PAUSED:
+        status = 200
+        resp_body = b"ok"
         resp_ct = "text/plain"
+    else:
+        try:
+            upstream = await client.request(request.method, url, content=body, headers=headers)
+            status = upstream.status_code
+            resp_body = upstream.content
+            resp_ct = upstream.headers.get("content-type")
+        except Exception as e:
+            log.exception("upstream failed")
+            status = 502
+            resp_body = f"proxy upstream error: {e}".encode()
+            resp_ct = "text/plain"
 
     if tail.startswith("text"):
         try:
@@ -96,7 +108,8 @@ async def proxy(tail: str, request: Request, authorization: str | None = Header(
                 except json.JSONDecodeError:
                     pass
             dev = _device(authorization)
-            await _tg(f"[{dev}] {msg_type}\nFrom: {sender}\n\n{text}")
+            tag = "[ПАУЗА] " if UPSTREAM_PAUSED else ""
+            await _tg(f"{tag}[{dev}] {msg_type}\nFrom: {sender}\n\n{text}")
         except Exception:
             log.exception("mirror failed; body=%r", body[:200])
 
